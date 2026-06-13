@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ func ioEOF() error {
 	return io.EOF
 }
 
-func sendWithProgress(conn writerWithWrite, duration time.Duration, interval time.Duration, cb ProgressCallback) (int, time.Duration, error) {
+func sendWithProgress(ctx context.Context, conn writerWithWrite, duration time.Duration, interval time.Duration, cb ProgressCallback) (int, time.Duration, error) {
 	data := make([]byte, chunkSize)
 	_, err := randRead(data)
 	if err != nil {
@@ -41,6 +42,12 @@ func sendWithProgress(conn writerWithWrite, duration time.Duration, interval tim
 	lastReport := start
 
 	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return sent, time.Since(start), ctx.Err()
+		default:
+		}
+
 		n, err := conn.Write(data)
 		if err != nil {
 			return sent, time.Since(start), err
@@ -65,7 +72,7 @@ func sendWithProgress(conn writerWithWrite, duration time.Duration, interval tim
 	return sent, time.Since(start), nil
 }
 
-func recvWithProgress(conn readerWithRead, duration time.Duration, interval time.Duration, cb ProgressCallback) (int, time.Duration, error) {
+func recvWithProgress(ctx context.Context, conn readerWithRead, duration time.Duration, interval time.Duration, cb ProgressCallback) (int, time.Duration, error) {
 	buf := make([]byte, chunkSize)
 	start := time.Now()
 	deadline := start.Add(duration)
@@ -73,6 +80,12 @@ func recvWithProgress(conn readerWithRead, duration time.Duration, interval time
 	lastReport := start
 
 	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return recv, time.Since(start), ctx.Err()
+		default:
+		}
+
 		conn.SetReadDeadline(deadline)
 		n, err := conn.Read(buf)
 		if err != nil {

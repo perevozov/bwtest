@@ -1,30 +1,34 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
-func runClient(addr string) {
-	fmt.Printf("Connecting to %s...\n", addr)
+func runClient(ctx context.Context, addr string, logger *slog.Logger) {
+	logger.Info("Connecting", slog.String("addr", addr))
 
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		log.Fatalf("Failed to connect: %v", err)
+		logger.Error("Failed to connect", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 	defer conn.Close()
 
-	fmt.Println("Connected. Performing handshake...")
+	logger.Info("Connected, performing handshake")
 
-	if err := clientHandshake(conn); err != nil {
-		log.Fatalf("Handshake failed: %v", err)
+	if err := clientHandshake(ctx, conn); err != nil {
+		logger.Error("Handshake failed", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 
-	fmt.Printf("Handshake successful. Starting %v bandwidth test...\n\n", testDuration)
+	logger.Info("Handshake successful, starting bandwidth test", slog.Duration("duration", testDuration))
 
 	// Phase 1: Receive data from server with live graph
 	recvGraph := newLiveGraph("Server -> Client (Download)", 60, 10, testDuration)
@@ -37,9 +41,10 @@ func runClient(addr string) {
 		renderLive(recvGraph, nil)
 	}
 
-	recvBytes, recvTime, err = recvWithProgress(conn, testDuration, 100*time.Millisecond, recvCb)
+	recvBytes, recvTime, err = recvWithProgress(ctx, conn, testDuration, 100*time.Millisecond, recvCb)
 	if err != nil {
-		log.Fatalf("Receive failed: %v", err)
+		logger.Error("Receive failed", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 	clientRecvBps = float64(recvBytes) * 8 / recvTime.Seconds()
 
@@ -54,17 +59,18 @@ func runClient(addr string) {
 		renderLive(nil, sendGraph)
 	}
 
-	sentBytes, sendTime, err = sendWithProgress(conn, testDuration, 100*time.Millisecond, sendCb)
+	sentBytes, sendTime, err = sendWithProgress(ctx, conn, testDuration, 100*time.Millisecond, sendCb)
 	if err != nil {
-		log.Fatalf("Send failed: %v", err)
+		logger.Error("Send failed", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 	clientSendBps = float64(sentBytes) * 8 / sendTime.Seconds()
 
 	// Read server results
 	conn.SetReadDeadline(time.Time{})
-	serverSendBps, serverRecvBps, err := readServerResult(conn)
+	serverSendBps, serverRecvBps, err := readServerResult(ctx, conn)
 	if err != nil {
-		log.Printf("Failed to read server results: %v", err)
+		logger.Error("Failed to read server results", slog.String("error", err.Error()))
 	}
 
 	// Display final results
@@ -82,12 +88,14 @@ func renderLive(recvGraph, sendGraph *liveGraph) {
 	}
 }
 
-func clientHandshake(conn net.Conn) error {
+func clientHandshake(ctx context.Context, conn net.Conn) error {
+	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err := conn.Write([]byte(handshakeMagic))
 	if err != nil {
 		return err
 	}
 
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	buf := make([]byte, 3)
 	n, err := conn.Read(buf)
 	if err != nil {
@@ -99,12 +107,18 @@ func clientHandshake(conn net.Conn) error {
 	return nil
 }
 
-func readServerResult(conn net.Conn) (float64, float64, error) {
+func readServerResult(ctx context.Context, conn net.Conn) (float64, float64, error) {
 	buf := make([]byte, 4096)
 	totalRead := 0
 	data := make([]byte, 0, 8192)
 
 	for {
+		select {
+		case <-ctx.Done():
+			return 0, 0, ctx.Err()
+		default:
+		}
+
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		n, err := conn.Read(buf)
 		if err != nil {
