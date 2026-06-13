@@ -77,12 +77,14 @@ func handleConnection(conn net.Conn, logger *slog.Logger) {
 	serverSendBps := float64(sentBytes) * 8 / serverSendTime.Seconds()
 
 	logger.Info("Receiving data", slog.String("remote", remoteAddr), slog.Duration("duration", testDuration))
-	recvBytes, serverRecvTime, err := recvForDuration(ctx, conn, testDuration)
+	recvBytes, serverRecvTime, err := recvForDuration(ctx, conn, testDuration+2*time.Second)
 	if err != nil {
 		logger.Error("Receive failed", slog.String("error", err.Error()))
 		return
 	}
 	serverRecvBps := float64(recvBytes) * 8 / serverRecvTime.Seconds()
+
+	conn.SetReadDeadline(time.Time{})
 
 	result := fmt.Sprintf("%.2f %.2f %d %d\n", serverSendBps, serverRecvBps, sentBytes, recvBytes)
 	conn.Write([]byte(resultMarker))

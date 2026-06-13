@@ -46,6 +46,13 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 		}
 	}()
 
+	sendCh := make(chan ProgressSample, 32)
+	go func() {
+		for sample := range sendCh {
+			p.Send(progressMsg(sample))
+		}
+	}()
+
 	go func() {
 		if _, err := p.Run(); err != nil {
 			logger.Error("TUI error", slog.String("error", err.Error()))
@@ -61,19 +68,15 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 	}
 	clientRecvBps = float64(recvBytes) * 8 / recvTime.Seconds()
 
+	conn.SetReadDeadline(time.Time{})
+	conn.SetWriteDeadline(time.Time{})
+
 	p.Send(phaseCompleteMsg{
 		bytes:    recvBytes,
 		elapsed:  recvTime,
 		avgBps:   clientRecvBps,
 		isUpload: false,
 	})
-
-	sendCh := make(chan ProgressSample, 32)
-	go func() {
-		for sample := range sendCh {
-			p.Send(progressMsg(sample))
-		}
-	}()
 
 	sentBytes, sendTime, err = sendWithProgress(ctx, conn, testDuration, 100*time.Millisecond, sendCh)
 	close(sendCh)
@@ -92,6 +95,8 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 	})
 
 	conn.SetReadDeadline(time.Time{})
+	conn.SetWriteDeadline(time.Time{})
+
 	serverSendBps, serverRecvBps, err := readServerResult(ctx, conn)
 	if err != nil {
 		logger.Error("Failed to read server results", slog.String("error", err.Error()))
@@ -159,7 +164,7 @@ func readServerResult(ctx context.Context, conn net.Conn) (float64, float64, err
 			return serverSendBps, serverRecvBps, nil
 		}
 
-		if totalRead > 1024*1024 {
+		if totalRead > 64*1024*1024 {
 			return 0, 0, fmt.Errorf("result marker not found after reading %d bytes", totalRead)
 		}
 	}
