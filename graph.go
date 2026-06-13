@@ -7,10 +7,16 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 	"time"
 )
 
-type ProgressCallback func(bytes int, elapsed time.Duration, remaining time.Duration, bps float64)
+type ProgressSample struct {
+	Bytes     int
+	Elapsed   time.Duration
+	Remaining time.Duration
+	Bps       float64
+}
 
 type writerWithWrite interface {
 	Write([]byte) (int, error)
@@ -29,7 +35,7 @@ func ioEOF() error {
 	return io.EOF
 }
 
-func sendWithProgress(ctx context.Context, conn writerWithWrite, duration time.Duration, interval time.Duration, cb ProgressCallback) (int, time.Duration, error) {
+func sendWithProgress(ctx context.Context, conn writerWithWrite, duration time.Duration, interval time.Duration, ch chan<- ProgressSample) (int, time.Duration, error) {
 	data := make([]byte, chunkSize)
 	_, err := randRead(data)
 	if err != nil {
@@ -55,24 +61,24 @@ func sendWithProgress(ctx context.Context, conn writerWithWrite, duration time.D
 		sent += n
 
 		now := time.Now()
-		if now.Sub(lastReport) >= interval && cb != nil {
+		if now.Sub(lastReport) >= interval && ch != nil {
 			elapsed := now.Sub(start)
 			remaining := max(deadline.Sub(now), 0)
 			bps := float64(sent) * 8 / elapsed.Seconds()
-			cb(sent, elapsed, remaining, bps)
+			ch <- ProgressSample{Bytes: sent, Elapsed: elapsed, Remaining: remaining, Bps: bps}
 			lastReport = now
 		}
 	}
 
-	if cb != nil {
+	if ch != nil {
 		elapsed := time.Since(start)
-		cb(sent, elapsed, 0, float64(sent)*8/elapsed.Seconds())
+		ch <- ProgressSample{Bytes: sent, Elapsed: elapsed, Remaining: 0, Bps: float64(sent) * 8 / elapsed.Seconds()}
 	}
 
 	return sent, time.Since(start), nil
 }
 
-func recvWithProgress(ctx context.Context, conn readerWithRead, duration time.Duration, interval time.Duration, cb ProgressCallback) (int, time.Duration, error) {
+func recvWithProgress(ctx context.Context, conn readerWithRead, duration time.Duration, interval time.Duration, ch chan<- ProgressSample) (int, time.Duration, error) {
 	buf := make([]byte, chunkSize)
 	start := time.Now()
 	deadline := start.Add(duration)
@@ -99,18 +105,18 @@ func recvWithProgress(ctx context.Context, conn readerWithRead, duration time.Du
 		recv += n
 
 		now := time.Now()
-		if now.Sub(lastReport) >= interval && cb != nil {
+		if now.Sub(lastReport) >= interval && ch != nil {
 			elapsed := now.Sub(start)
 			remaining := max(deadline.Sub(now), 0)
 			bps := float64(recv) * 8 / elapsed.Seconds()
-			cb(recv, elapsed, remaining, bps)
+			ch <- ProgressSample{Bytes: recv, Elapsed: elapsed, Remaining: remaining, Bps: bps}
 			lastReport = now
 		}
 	}
 
-	if cb != nil {
+	if ch != nil {
 		elapsed := time.Since(start)
-		cb(recv, elapsed, 0, float64(recv)*8/elapsed.Seconds())
+		ch <- ProgressSample{Bytes: recv, Elapsed: elapsed, Remaining: 0, Bps: float64(recv) * 8 / elapsed.Seconds()}
 	}
 
 	return recv, time.Since(start), nil
@@ -123,6 +129,7 @@ type bandwidthSample struct {
 }
 
 type liveGraph struct {
+	mu        sync.RWMutex
 	samples   []bandwidthSample
 	maxBps    float64
 	width     int
@@ -134,26 +141,44 @@ type liveGraph struct {
 	duration  time.Duration
 }
 
-func newLiveGraph(title string, width, height int, duration time.Duration) *liveGraph {
-	return &liveGraph{
+func newLiveGraph(ctx context.Context, title string, width, height int, duration time.Duration, ch <-chan ProgressSample) *liveGraph {
+	g := &liveGraph{
 		width:    width,
 		height:   height,
 		title:    title,
 		duration: duration,
 	}
+	go g.processSamples(ctx, ch)
+	return g
 }
 
-func (g *liveGraph) addSample(s bandwidthSample, bytes int, elapsed, remaining time.Duration) {
-	g.samples = append(g.samples, s)
-	g.bytes = bytes
-	g.elapsed = elapsed
-	g.remaining = remaining
-	if s.bps > g.maxBps {
-		g.maxBps = s.bps
+func (g *liveGraph) processSamples(ctx context.Context, ch <-chan ProgressSample) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sample, ok := <-ch:
+			if !ok {
+				return
+			}
+			g.mu.Lock()
+			g.samples = append(g.samples, bandwidthSample{time: sample.Elapsed, bps: sample.Bps, bytes: sample.Bytes})
+			g.bytes = sample.Bytes
+			g.elapsed = sample.Elapsed
+			g.remaining = sample.Remaining
+			if sample.Bps > g.maxBps {
+				g.maxBps = sample.Bps
+			}
+			g.mu.Unlock()
+			fmt.Print("\033[2J\033[H")
+			fmt.Print(g.render())
+		}
 	}
 }
 
 func (g *liveGraph) render() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	var sb strings.Builder
 
 	fmt.Fprintf(&sb, "  %s\n", g.title)

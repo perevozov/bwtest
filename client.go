@@ -31,17 +31,14 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 	logger.Info("Handshake successful, starting bandwidth test", slog.Duration("duration", testDuration))
 
 	// Phase 1: Receive data from server with live graph
-	recvGraph := newLiveGraph("Server -> Client (Download)", 60, 10, testDuration)
+	recvCh := make(chan ProgressSample, 32)
+	recvGraph := newLiveGraph(ctx, "Server -> Client (Download)", 60, 10, testDuration, recvCh)
 	var clientRecvBps float64
 	var recvBytes int
 	var recvTime time.Duration
 
-	recvCb := func(bytes int, elapsed time.Duration, remaining time.Duration, bps float64) {
-		recvGraph.addSample(bandwidthSample{time: elapsed, bps: bps, bytes: bytes}, bytes, elapsed, remaining)
-		renderLive(recvGraph, nil)
-	}
-
-	recvBytes, recvTime, err = recvWithProgress(ctx, conn, testDuration, 100*time.Millisecond, recvCb)
+	recvBytes, recvTime, err = recvWithProgress(ctx, conn, testDuration, 100*time.Millisecond, recvCh)
+	close(recvCh)
 	if err != nil {
 		logger.Error("Receive failed", slog.String("error", err.Error()))
 		os.Exit(1)
@@ -49,17 +46,14 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 	clientRecvBps = float64(recvBytes) * 8 / recvTime.Seconds()
 
 	// Phase 2: Send data to server with live graph
-	sendGraph := newLiveGraph("Client -> Server (Upload)", 60, 10, testDuration)
+	sendCh := make(chan ProgressSample, 32)
+	sendGraph := newLiveGraph(ctx, "Client -> Server (Upload)", 60, 10, testDuration, sendCh)
 	var clientSendBps float64
 	var sentBytes int
 	var sendTime time.Duration
 
-	sendCb := func(bytes int, elapsed time.Duration, remaining time.Duration, bps float64) {
-		sendGraph.addSample(bandwidthSample{time: elapsed, bps: bps, bytes: bytes}, bytes, elapsed, remaining)
-		renderLive(nil, sendGraph)
-	}
-
-	sentBytes, sendTime, err = sendWithProgress(ctx, conn, testDuration, 100*time.Millisecond, sendCb)
+	sentBytes, sendTime, err = sendWithProgress(ctx, conn, testDuration, 100*time.Millisecond, sendCh)
+	close(sendCh)
 	if err != nil {
 		logger.Error("Send failed", slog.String("error", err.Error()))
 		os.Exit(1)
@@ -75,17 +69,6 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 
 	// Display final results
 	displayFinalResults(clientSendBps, clientRecvBps, serverSendBps, serverRecvBps, sentBytes, recvBytes, sendTime, recvTime, sendGraph, recvGraph)
-}
-
-func renderLive(recvGraph, sendGraph *liveGraph) {
-	fmt.Print("\033[2J\033[H")
-
-	if recvGraph != nil {
-		fmt.Println(recvGraph.render())
-	}
-	if sendGraph != nil {
-		fmt.Println(sendGraph.render())
-	}
 }
 
 func clientHandshake(ctx context.Context, conn net.Conn) error {
