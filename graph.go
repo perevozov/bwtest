@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strings"
-	"sync"
 	"time"
 )
 
@@ -126,115 +124,6 @@ type bandwidthSample struct {
 	time  time.Duration
 	bps   float64
 	bytes int
-}
-
-type liveGraph struct {
-	mu        sync.RWMutex
-	samples   []bandwidthSample
-	maxBps    float64
-	width     int
-	height    int
-	title     string
-	bytes     int
-	elapsed   time.Duration
-	remaining time.Duration
-	duration  time.Duration
-}
-
-func newLiveGraph(ctx context.Context, title string, width, height int, duration time.Duration, ch <-chan ProgressSample) *liveGraph {
-	g := &liveGraph{
-		width:    width,
-		height:   height,
-		title:    title,
-		duration: duration,
-	}
-	go g.processSamples(ctx, ch)
-	return g
-}
-
-func (g *liveGraph) processSamples(ctx context.Context, ch <-chan ProgressSample) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case sample, ok := <-ch:
-			if !ok {
-				return
-			}
-			g.mu.Lock()
-			g.samples = append(g.samples, bandwidthSample{time: sample.Elapsed, bps: sample.Bps, bytes: sample.Bytes})
-			g.bytes = sample.Bytes
-			g.elapsed = sample.Elapsed
-			g.remaining = sample.Remaining
-			if sample.Bps > g.maxBps {
-				g.maxBps = sample.Bps
-			}
-			g.mu.Unlock()
-			fmt.Print("\033[2J\033[H")
-			fmt.Print(g.render())
-		}
-	}
-}
-
-func (g *liveGraph) render() string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	var sb strings.Builder
-
-	fmt.Fprintf(&sb, "  %s\n", g.title)
-
-	if len(g.samples) == 0 {
-		sb.WriteString("  Waiting for data...\n")
-		return sb.String()
-	}
-
-	// Progress bar based on time
-	progress := 0.0
-	if g.duration > 0 {
-		progress = float64(g.elapsed) / float64(g.duration)
-		if progress > 1.0 {
-			progress = 1.0
-		}
-	}
-	barWidth := g.width
-	filled := min(int(progress*float64(barWidth)), barWidth)
-	progressBar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
-	remainingStr := formatDuration(g.remaining)
-	fmt.Fprintf(&sb, "  [%s] %s left\n", progressBar, remainingStr)
-	sb.WriteString("\n")
-
-	maxBps := g.maxBps
-	if maxBps == 0 {
-		maxBps = 1
-	}
-
-	graphWidth := min(len(g.samples), g.width)
-
-	startIdx := max(len(g.samples)-graphWidth, 0)
-
-	for row := g.height - 1; row >= 0; row-- {
-		threshold := float64(row+1) / float64(g.height) * maxBps
-
-		sb.WriteString("  ")
-		for col := range graphWidth {
-			sample := g.samples[startIdx+col]
-			if sample.bps >= threshold {
-				sb.WriteString("█")
-			} else {
-				sb.WriteString(" ")
-			}
-		}
-		sb.WriteString("\n")
-	}
-
-	sb.WriteString("  ")
-	sb.WriteString(strings.Repeat("-", graphWidth))
-	sb.WriteString("\n")
-
-	lastSample := g.samples[len(g.samples)-1]
-	fmt.Fprintf(&sb, "  %s | %s transferred | %s elapsed\n", formatBps(lastSample.bps), formatBytes(lastSample.bytes), formatDuration(g.elapsed))
-
-	return sb.String()
 }
 
 func movingAverage(samples []bandwidthSample, window int) float64 {

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func runClient(ctx context.Context, addr string, logger *slog.Logger) {
@@ -30,45 +32,78 @@ func runClient(ctx context.Context, addr string, logger *slog.Logger) {
 
 	logger.Info("Handshake successful, starting bandwidth test", slog.Duration("duration", testDuration))
 
-	// Phase 1: Receive data from server with live graph
+	model := newTUIModel(60, 10, testDuration)
+	p := tea.NewProgram(model)
+
+	var clientRecvBps, clientSendBps float64
+	var recvBytes, sentBytes int
+	var recvTime, sendTime time.Duration
+
 	recvCh := make(chan ProgressSample, 32)
-	recvGraph := newLiveGraph(ctx, "Server -> Client (Download)", 60, 10, testDuration, recvCh)
-	var clientRecvBps float64
-	var recvBytes int
-	var recvTime time.Duration
+	go func() {
+		for sample := range recvCh {
+			p.Send(progressMsg(sample))
+		}
+	}()
+
+	go func() {
+		if _, err := p.Run(); err != nil {
+			logger.Error("TUI error", slog.String("error", err.Error()))
+		}
+	}()
 
 	recvBytes, recvTime, err = recvWithProgress(ctx, conn, testDuration, 100*time.Millisecond, recvCh)
 	close(recvCh)
 	if err != nil {
+		p.Send(abortMsg{})
 		logger.Error("Receive failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 	clientRecvBps = float64(recvBytes) * 8 / recvTime.Seconds()
 
-	// Phase 2: Send data to server with live graph
+	p.Send(phaseCompleteMsg{
+		bytes:    recvBytes,
+		elapsed:  recvTime,
+		avgBps:   clientRecvBps,
+		isUpload: false,
+	})
+
 	sendCh := make(chan ProgressSample, 32)
-	sendGraph := newLiveGraph(ctx, "Client -> Server (Upload)", 60, 10, testDuration, sendCh)
-	var clientSendBps float64
-	var sentBytes int
-	var sendTime time.Duration
+	go func() {
+		for sample := range sendCh {
+			p.Send(progressMsg(sample))
+		}
+	}()
 
 	sentBytes, sendTime, err = sendWithProgress(ctx, conn, testDuration, 100*time.Millisecond, sendCh)
 	close(sendCh)
 	if err != nil {
+		p.Send(abortMsg{})
 		logger.Error("Send failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 	clientSendBps = float64(sentBytes) * 8 / sendTime.Seconds()
 
-	// Read server results
+	p.Send(phaseCompleteMsg{
+		bytes:    sentBytes,
+		elapsed:  sendTime,
+		avgBps:   clientSendBps,
+		isUpload: true,
+	})
+
 	conn.SetReadDeadline(time.Time{})
 	serverSendBps, serverRecvBps, err := readServerResult(ctx, conn)
 	if err != nil {
 		logger.Error("Failed to read server results", slog.String("error", err.Error()))
 	}
 
-	// Display final results
-	displayFinalResults(clientSendBps, clientRecvBps, serverSendBps, serverRecvBps, sentBytes, recvBytes, sendTime, recvTime, sendGraph, recvGraph)
+	p.Send(testCompleteMsg{
+		serverSendBps: serverSendBps,
+		serverRecvBps: serverRecvBps,
+	})
+
+	displayFinalResults(clientSendBps, clientRecvBps, serverSendBps, serverRecvBps,
+		sentBytes, recvBytes, sendTime, recvTime)
 }
 
 func clientHandshake(ctx context.Context, conn net.Conn) error {
@@ -150,25 +185,18 @@ func formatBytes(bytes int) string {
 	return fmt.Sprintf("%d B", bytes)
 }
 
-func displayFinalResults(clientSendBps, clientRecvBps, serverSendBps, serverRecvBps float64, sentBytes, recvBytes int, sendTime, recvTime time.Duration, sendGraph, recvGraph *liveGraph) {
-	fmt.Print("\033[2J\033[H")
-
+func displayFinalResults(clientSendBps, clientRecvBps, serverSendBps, serverRecvBps float64,
+	sentBytes, recvBytes int, sendTime, recvTime time.Duration) {
 	width := 70
 	fmt.Println(strings.Repeat("=", width))
 	fmt.Println("                    BANDWIDTH TEST RESULTS")
 	fmt.Println(strings.Repeat("=", width))
 	fmt.Println()
 
-	if recvGraph != nil {
-		fmt.Println(recvGraph.render())
-	}
-	if sendGraph != nil {
-		fmt.Println(sendGraph.render())
-	}
-
-	fmt.Println(strings.Repeat("-", width))
-	fmt.Printf("  Client -> Server (Upload):   %s (%s in %s)\n", formatBps(clientSendBps), formatBytes(sentBytes), formatDuration(sendTime))
-	fmt.Printf("  Server -> Client (Download): %s (%s in %s)\n", formatBps(clientRecvBps), formatBytes(recvBytes), formatDuration(recvTime))
+	fmt.Printf("  Client -> Server (Upload):   %s (%s in %s)\n",
+		formatBps(clientSendBps), formatBytes(sentBytes), formatDuration(sendTime))
+	fmt.Printf("  Server -> Client (Download): %s (%s in %s)\n",
+		formatBps(clientRecvBps), formatBytes(recvBytes), formatDuration(recvTime))
 
 	if serverSendBps > 0 || serverRecvBps > 0 {
 		fmt.Println()
