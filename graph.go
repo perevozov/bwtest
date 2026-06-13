@@ -50,10 +50,7 @@ func sendWithProgress(conn writerWithWrite, duration time.Duration, interval tim
 		now := time.Now()
 		if now.Sub(lastReport) >= interval && cb != nil {
 			elapsed := now.Sub(start)
-			remaining := deadline.Sub(now)
-			if remaining < 0 {
-				remaining = 0
-			}
+			remaining := max(deadline.Sub(now), 0)
 			bps := float64(sent) * 8 / elapsed.Seconds()
 			cb(sent, elapsed, remaining, bps)
 			lastReport = now
@@ -91,10 +88,7 @@ func recvWithProgress(conn readerWithRead, duration time.Duration, interval time
 		now := time.Now()
 		if now.Sub(lastReport) >= interval && cb != nil {
 			elapsed := now.Sub(start)
-			remaining := deadline.Sub(now)
-			if remaining < 0 {
-				remaining = 0
-			}
+			remaining := max(deadline.Sub(now), 0)
 			bps := float64(recv) * 8 / elapsed.Seconds()
 			cb(recv, elapsed, remaining, bps)
 			lastReport = now
@@ -149,7 +143,7 @@ func (g *liveGraph) addSample(s bandwidthSample, bytes int, elapsed, remaining t
 func (g *liveGraph) render() string {
 	var sb strings.Builder
 
-	sb.WriteString(fmt.Sprintf("  %s\n", g.title))
+	fmt.Fprintf(&sb, "  %s\n", g.title)
 
 	if len(g.samples) == 0 {
 		sb.WriteString("  Waiting for data...\n")
@@ -165,13 +159,10 @@ func (g *liveGraph) render() string {
 		}
 	}
 	barWidth := g.width
-	filled := int(progress * float64(barWidth))
-	if filled > barWidth {
-		filled = barWidth
-	}
+	filled := min(int(progress*float64(barWidth)), barWidth)
 	progressBar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 	remainingStr := formatDuration(g.remaining)
-	sb.WriteString(fmt.Sprintf("  [%s] %s left\n", progressBar, remainingStr))
+	fmt.Fprintf(&sb, "  [%s] %s left\n", progressBar, remainingStr)
 	sb.WriteString("\n")
 
 	maxBps := g.maxBps
@@ -179,21 +170,15 @@ func (g *liveGraph) render() string {
 		maxBps = 1
 	}
 
-	graphWidth := g.width
-	if len(g.samples) < graphWidth {
-		graphWidth = len(g.samples)
-	}
+	graphWidth := min(len(g.samples), g.width)
 
-	startIdx := len(g.samples) - graphWidth
-	if startIdx < 0 {
-		startIdx = 0
-	}
+	startIdx := max(len(g.samples)-graphWidth, 0)
 
 	for row := g.height - 1; row >= 0; row-- {
 		threshold := float64(row+1) / float64(g.height) * maxBps
 
 		sb.WriteString("  ")
-		for col := 0; col < graphWidth; col++ {
+		for col := range graphWidth {
 			sample := g.samples[startIdx+col]
 			if sample.bps >= threshold {
 				sb.WriteString("█")
@@ -209,7 +194,7 @@ func (g *liveGraph) render() string {
 	sb.WriteString("\n")
 
 	lastSample := g.samples[len(g.samples)-1]
-	sb.WriteString(fmt.Sprintf("  %s | %s transferred | %s elapsed\n", formatBps(lastSample.bps), formatBytes(lastSample.bytes), formatDuration(g.elapsed)))
+	fmt.Fprintf(&sb, "  %s | %s transferred | %s elapsed\n", formatBps(lastSample.bps), formatBytes(lastSample.bytes), formatDuration(g.elapsed))
 
 	return sb.String()
 }
@@ -219,10 +204,7 @@ func movingAverage(samples []bandwidthSample, window int) float64 {
 		return 0
 	}
 
-	start := len(samples) - window
-	if start < 0 {
-		start = 0
-	}
+	start := max(len(samples)-window, 0)
 
 	var sum float64
 	var count int
